@@ -62,6 +62,44 @@ BUILTIN_CHATBOT_PRESETS = {
 }
 
 
+GROQ_MODEL_DEFAULT = "openai/gpt-oss-20b"
+GROQ_MODEL_OPTIONS = {
+    "openai/gpt-oss-20b": "GPT OSS 20B",
+    "openai/gpt-oss-120b": "GPT OSS 120B",
+}
+GROQ_DM_MAX_TOKENS = 240
+GROQ_DM_RETRY_TOKENS = 320
+GROQ_OPEN_MAX_TOKENS = 160
+GROQ_OPEN_RETRY_TOKENS = 220
+GROQ_WEEKLY_MAX_TOKENS = 640
+GROQ_WEEKLY_RETRY_TOKENS = 800
+
+
+def _normalize_groq_model(value):
+    model = str(value or '').strip()
+    return model if model in GROQ_MODEL_OPTIONS else GROQ_MODEL_DEFAULT
+
+
+def _groq_model_label(value=None):
+    model = _normalize_groq_model(value)
+    return GROQ_MODEL_OPTIONS.get(model, model)
+
+
+def _current_groq_model():
+    return _normalize_groq_model(_cfg().get('groq_model', GROQ_MODEL_DEFAULT))
+
+
+def _groq_max_tokens(channel="dm", retry=False, cfg=None):
+    cfg = cfg or _cfg()
+    if str(channel).strip().lower() == "open":
+        default = GROQ_OPEN_RETRY_TOKENS if retry else GROQ_OPEN_MAX_TOKENS
+        key = "groq_open_retry_tokens" if retry else "groq_open_max_tokens"
+    else:
+        default = GROQ_DM_RETRY_TOKENS if retry else GROQ_DM_MAX_TOKENS
+        key = "groq_dm_retry_tokens" if retry else "groq_dm_max_tokens"
+    return _sanitize_positive_int(cfg.get(key, default), default)
+
+
 def _cfg():
     try:
         with open(_CONFIG_PATH) as _f:
@@ -135,7 +173,6 @@ def _load_api_key():
         return ''
 
 GROQ_API_KEY     = _load_api_key()
-MODEL            = "llama-3.1-8b-instant"
 MAX_MESH_MSG_LEN = 200
 
 _c = _cfg()
@@ -377,9 +414,10 @@ PA_VIEW_PIHOLE    = 5
 PA_VIEW_MATRIX    = 6
 PA_VIEW_NWS       = 7
 PA_VIEW_MESSAGES  = 8
-PA_VIEW_TEST_TX   = 9
+PA_VIEW_SUMMARY   = 9
+PA_VIEW_TEST_TX   = 10
 _current_view     = PA_VIEW_DASHBOARD
-NUM_PA_VIEWS      = 10
+NUM_PA_VIEWS      = 11
 _matrix_active    = False
 _seen_anomalies   = set()
 
@@ -401,6 +439,8 @@ _msg_selected_idx  = 0
 _msg_scroll_offset = 0
 _DM_LOG_FILE       = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.meshbot_dm_log.jsonl')
 _OPEN_LOG_FILE     = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.meshbot_open_log.jsonl')
+_REPLY_STATS_FILE  = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.meshbot_reply_stats.json')
+_reply_stats_lock  = threading.Lock()
 
 # Manual test sender state
 _manual_test_selected_idx = 0
@@ -503,6 +543,16 @@ def _settings_html(cfg, status_message=""):
     if open_mesh_mode not in ('canned', 'groq'):
         open_mesh_mode = 'canned'
     broadcast_daily_max = _sanitize_positive_int(cfg.get('broadcast_daily_max', BROADCAST_DAILY_MAX), BROADCAST_DAILY_MAX)
+    selected_groq_model = _normalize_groq_model(cfg.get('groq_model', GROQ_MODEL_DEFAULT))
+    groq_dm_max_tokens = _groq_max_tokens('dm', retry=False, cfg=cfg)
+    groq_dm_retry_tokens = _groq_max_tokens('dm', retry=True, cfg=cfg)
+    groq_open_max_tokens = _groq_max_tokens('open', retry=False, cfg=cfg)
+    groq_open_retry_tokens = _groq_max_tokens('open', retry=True, cfg=cfg)
+
+    groq_model_markup = "\n".join(
+        f'<option value="{_escape_html(value)}"{" selected" if value == selected_groq_model else ""}>{_escape_html(label)}</option>'
+        for value, label in GROQ_MODEL_OPTIONS.items()
+    )
 
     preset_options = [
         ('meshtastic', 'Meshtastic (built-in)'),
@@ -559,7 +609,7 @@ def _settings_html(cfg, status_message=""):
     <div class="grid">
       <div class="card">
         <h2>Runtime</h2>
-        <div class="sub">Open mesh: <strong>{_escape_html(open_mesh_mode)}</strong><br>Daily open-mesh replies: <strong>{broadcast_daily_max}</strong><br>Active personality: <strong>{_escape_html(_active_personality_label(cfg))}</strong></div>
+        <div class="sub">Open mesh: <strong>{_escape_html(open_mesh_mode)}</strong><br>Daily open-mesh replies: <strong>{broadcast_daily_max}</strong><br>Groq model: <strong>{_escape_html(_groq_model_label(selected_groq_model))}</strong><br>Groq tokens: <strong>DM {groq_dm_max_tokens}/{groq_dm_retry_tokens}</strong> · <strong>Open {groq_open_max_tokens}/{groq_open_retry_tokens}</strong><br>Active personality: <strong>{_escape_html(_active_personality_label(cfg))}</strong></div>
       </div>
       <div class="card">
         <h2>Logs</h2>
@@ -577,6 +627,39 @@ def _settings_html(cfg, status_message=""):
           <input id="serial_port" name="serial_port" type="text" value="{_escape_html(cfg.get('serial_port', SERIAL_PORT or ''))}" placeholder="/dev/ttyACM0">
         </div>
       </div>
+
+      <div class="row">
+        <div>
+          <label for="groq_model">Groq Chat Model</label>
+          <select id="groq_model" name="groq_model">
+            {groq_model_markup}
+          </select>
+          <div class="muted">Used for Groq-powered DM replies and open-mesh replies.</div>
+        </div>
+      </div>
+
+      <div class="row">
+        <div>
+          <label for="groq_dm_max_tokens">Groq DM max tokens</label>
+          <input id="groq_dm_max_tokens" name="groq_dm_max_tokens" type="number" min="1" max="9999" value="{groq_dm_max_tokens}">
+        </div>
+        <div>
+          <label for="groq_dm_retry_tokens">Groq DM retry tokens</label>
+          <input id="groq_dm_retry_tokens" name="groq_dm_retry_tokens" type="number" min="1" max="9999" value="{groq_dm_retry_tokens}">
+        </div>
+      </div>
+
+      <div class="row">
+        <div>
+          <label for="groq_open_max_tokens">Groq open-mesh max tokens</label>
+          <input id="groq_open_max_tokens" name="groq_open_max_tokens" type="number" min="1" max="9999" value="{groq_open_max_tokens}">
+        </div>
+        <div>
+          <label for="groq_open_retry_tokens">Groq open-mesh retry tokens</label>
+          <input id="groq_open_retry_tokens" name="groq_open_retry_tokens" type="number" min="1" max="9999" value="{groq_open_retry_tokens}">
+        </div>
+      </div>
+      <div class="muted">Higher token budgets reduce the chance of cut-off replies or blank outputs; the retry values are used when the first request runs out of room.</div>
 
       <div class="row">
         <div>
@@ -676,6 +759,11 @@ class _SettingsHandler(BaseHTTPRequestHandler):
 
         cfg = _cfg()
         cfg['groq_api_key'] = str(form.get('groq_api_key', '')).strip()
+        cfg['groq_model'] = _normalize_groq_model(form.get('groq_model', GROQ_MODEL_DEFAULT))
+        cfg['groq_dm_max_tokens'] = _sanitize_positive_int(form.get('groq_dm_max_tokens', GROQ_DM_MAX_TOKENS), GROQ_DM_MAX_TOKENS)
+        cfg['groq_dm_retry_tokens'] = _sanitize_positive_int(form.get('groq_dm_retry_tokens', GROQ_DM_RETRY_TOKENS), GROQ_DM_RETRY_TOKENS)
+        cfg['groq_open_max_tokens'] = _sanitize_positive_int(form.get('groq_open_max_tokens', GROQ_OPEN_MAX_TOKENS), GROQ_OPEN_MAX_TOKENS)
+        cfg['groq_open_retry_tokens'] = _sanitize_positive_int(form.get('groq_open_retry_tokens', GROQ_OPEN_RETRY_TOKENS), GROQ_OPEN_RETRY_TOKENS)
         serial_port = str(form.get('serial_port', '')).strip()
         if serial_port:
             cfg['serial_port'] = serial_port
@@ -893,6 +981,121 @@ def _scroll_message(delta):
         return False
     _msg_scroll_offset = new_offset
     return True
+
+
+def _reply_event_dt(entry):
+    try:
+        return datetime.fromisoformat(str(entry.get('ts', '')).strip())
+    except Exception:
+        return None
+
+
+def _load_reply_events():
+    try:
+        with open(_REPLY_STATS_FILE) as f:
+            loaded = _json.load(f)
+    except Exception:
+        return []
+
+    raw_events = loaded.get('events', []) if isinstance(loaded, dict) else loaded
+    events = []
+    if isinstance(raw_events, list):
+        for item in raw_events:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get('kind', '')).strip().lower()
+            if kind not in ('dm', 'open'):
+                continue
+            dt = _reply_event_dt(item)
+            if dt is None:
+                continue
+            events.append({'ts': dt.isoformat(timespec='seconds'), 'kind': kind})
+    return events[-2000:]
+
+
+def _save_reply_events():
+    with _reply_stats_lock:
+        payload = {'events': list(_reply_events)}
+    try:
+        with open(_REPLY_STATS_FILE, 'w') as f:
+            _json.dump(payload, f, indent=2)
+    except Exception as e:
+        print(f"[LOG] write error ({os.path.basename(_REPLY_STATS_FILE)}): {e}")
+
+
+def _record_reply_event(kind, when=None):
+    kind = str(kind or '').strip().lower()
+    if kind not in ('dm', 'open'):
+        return
+    when = when or datetime.now()
+    entry = {'ts': when.isoformat(timespec='seconds'), 'kind': kind}
+    with _reply_stats_lock:
+        _reply_events.append(entry)
+        cutoff = when - timedelta(days=400)
+        _reply_events[:] = [item for item in _reply_events if (dt := _reply_event_dt(item)) and dt >= cutoff]
+    _save_reply_events()
+
+
+def _reply_counts(now=None):
+    now = now or datetime.now()
+    today_start = datetime(now.year, now.month, now.day)
+    now_iso = now.isocalendar()
+    counts = {
+        'today': {'total': 0, 'dm': 0, 'open': 0},
+        'week': {'total': 0, 'dm': 0, 'open': 0},
+        'month': {'total': 0, 'dm': 0, 'open': 0},
+    }
+    with _reply_stats_lock:
+        events = list(_reply_events)
+    for item in events:
+        dt = _reply_event_dt(item)
+        if dt is None:
+            continue
+        kind = str(item.get('kind', '')).strip().lower()
+        if kind not in ('dm', 'open'):
+            continue
+        if dt >= today_start:
+            counts['today']['total'] += 1
+            counts['today'][kind] += 1
+        dt_iso = dt.isocalendar()
+        if (dt_iso.year, dt_iso.week) == (now_iso.year, now_iso.week):
+            counts['week']['total'] += 1
+            counts['week'][kind] += 1
+        if (dt.year, dt.month) == (now.year, now.month):
+            counts['month']['total'] += 1
+            counts['month'][kind] += 1
+    return counts
+
+
+def _next_weekly_message_time(now=None):
+    now = now or datetime.now()
+    if not bool(_cfg().get('scheduled_test_enabled', SCHEDULED_TEST_ENABLED)):
+        return 'off'
+    try:
+        with open(_SCHEDULED_TEST_FILE) as f:
+            state = _json.load(f)
+    except Exception:
+        state = {}
+    next_send = str(state.get('next_send_at', '')).strip()
+    if not next_send:
+        return 'pending'
+    try:
+        dt = datetime.fromisoformat(next_send)
+    except Exception:
+        return 'pending'
+    if dt <= now:
+        return 'due soon'
+    days = (dt.date() - now.date()).days
+    if days <= 0:
+        return f"today {dt.strftime('%H:%M')}"
+    if days == 1:
+        return f"tomorrow {dt.strftime('%H:%M')}"
+    if days < 7:
+        return dt.strftime('%a %H:%M')
+    return dt.strftime('%b %d %H:%M')
+
+
+_reply_events = _load_reply_events()
 
 
 def _manual_test_message():
@@ -1398,6 +1601,25 @@ def _draw_pa_messages(draw, data):
     draw.text((56, 115), "L/R msg", font=F7, fill=(80, 80, 80))
 
 
+def _draw_pa_summary(draw, data):
+    counts = _reply_counts()
+    next_weekly = _next_weekly_message_time()
+    _pa_header(draw, "REPLY SUMMARY", (120, 80, 0))
+    y = 18
+
+    draw.text((2, y), f"TODAY {counts['today']['total']:>2}  DM {counts['today']['dm']:>2}  OP {counts['today']['open']:>2}", font=F8, fill=(220, 220, 220))
+    y += 15
+    draw.text((2, y), f"WEEK  {counts['week']['total']:>2}  DM {counts['week']['dm']:>2}  OP {counts['week']['open']:>2}", font=F8, fill=(160, 220, 255))
+    y += 15
+    draw.text((2, y), f"MONTH {counts['month']['total']:>2}  DM {counts['month']['dm']:>2}  OP {counts['month']['open']:>2}", font=F8, fill=(255, 220, 120))
+    y += 17
+    draw.line([(0, y), (128, y)], fill=(40, 40, 40)); y += 4
+    draw.text((2, y), "NEXT WEEK", font=F8, fill=(100, 220, 120))
+    draw.text((2, y + 11), str(next_weekly)[:20], font=F9, fill=(220, 220, 220))
+    draw.text((2, 115), "replies only", font=F7, fill=(80, 80, 80))
+    draw.text((66, 115), "DM + OPEN", font=F7, fill=(80, 80, 80))
+
+
 def _draw_pa_test_tx(draw, data):
     global _manual_test_status
     _pa_header(draw, "MESH TEST TX", (0, 90, 110))
@@ -1440,6 +1662,7 @@ _PA_VIEW_DRAW = [
     _draw_pa_matrix,
     _draw_pa_nws,
     _draw_pa_messages,
+    _draw_pa_summary,
     _draw_pa_test_tx,
 ]
 
@@ -2253,6 +2476,10 @@ def _random_scheduled_test_time(iso_year, iso_week, earliest=None):
 
 
 def _scheduled_weekly_message(now):
+    if _load_api_key():
+        generated = _weekly_generated_message(now)
+        if generated:
+            return generated
     iso_week = now.isocalendar().week
     idx = min(max(iso_week, 1), len(CANNED_SCHEDULED_TEST)) - 1
     return CANNED_SCHEDULED_TEST[idx]
@@ -2279,6 +2506,62 @@ def _holiday_send_info(now):
     return None, None
 
 
+def _season_label(now=None):
+    now = now or datetime.now()
+    if now.month in (12, 1, 2):
+        return "winter"
+    if now.month in (3, 4, 5):
+        return "spring"
+    if now.month in (6, 7, 8):
+        return "summer"
+    return "fall"
+
+
+def _weekly_context_summary(now=None):
+    now = now or datetime.now()
+    parts = [f"Location: {_canned_location()}.", f"Season: {_season_label(now)}."]
+    with _nws_lock:
+        nws = dict(_nws_data)
+    periods = nws.get("periods") if isinstance(nws, dict) else []
+    if periods:
+        current = periods[0] if isinstance(periods[0], dict) else {}
+        name = str(current.get("name", "")).strip()
+        short = str(current.get("shortForecast", "")).strip()
+        temp = current.get("temperature")
+        forecast_bits = []
+        if name:
+            forecast_bits.append(name)
+        if short:
+            forecast_bits.append(short)
+        if temp is not None:
+            forecast_bits.append(f"{temp}F")
+        if forecast_bits:
+            parts.append("Forecast: " + ", ".join(forecast_bits) + ".")
+    return " ".join(parts)
+
+
+def _scheduled_weekly_theme(now=None):
+    now = now or datetime.now()
+    rng = random.Random(_week_key(now))
+    return rng.choice(("mesh", "weather", "seasonal", "interesting"))
+
+
+def _weekly_generated_message(now=None):
+    now = now or datetime.now()
+    theme = _scheduled_weekly_theme(now)
+    reply = query_groq(
+        theme,
+        channel="open",
+        sender_label="scheduled weekly test",
+        category="scheduled_weekly",
+        max_tokens=GROQ_WEEKLY_MAX_TOKENS,
+        retry_max_tokens=GROQ_WEEKLY_RETRY_TOKENS,
+    )
+    if reply and reply != "[NO_REPLY]" and not reply.startswith("AI offline"):
+        return reply
+    return ""
+
+
 # ==== AI FUNCTION ====
 def _compact_mesh_text(text, limit):
     cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
@@ -2289,7 +2572,24 @@ def _compact_mesh_text(text, limit):
 
 def _build_groq_messages(prompt, channel="dm", sender_label="", category="generic"):
     system_prompt = CHATBOT_PERSONALITY_PROMPT or BUILTIN_CHATBOT_PRESETS['meshtastic']
-    if channel == "open":
+    if category == "scheduled_weekly":
+        scheduled_base = system_prompt
+        if len(scheduled_base) > 500:
+            scheduled_base = BUILTIN_CHATBOT_PRESETS['meshtastic']
+        system_prompt = (
+            f"{scheduled_base}\n"
+            "You are composing a proactive weekly public broadcast for a Meshtastic mesh. "
+            "This is not a reply to a received message. "
+            "Write one short original sentence only. "
+            "Use plain text, no markdown, no bullet points, no sign-off, and do not mention being an AI."
+        )
+        user_prompt = (
+            f"Create one weekly open-mesh check-in for {_canned_location()}.\n"
+            f"Theme: {prompt or 'mesh'}.\n"
+            f"Context: {_weekly_context_summary()}.\n"
+            "Keep it roughly 90 to 140 characters if possible."
+        )
+    elif channel == "open":
         system_prompt = (
             f"{system_prompt}\n"
             f"You are replying on the public Meshtastic open mesh from {_canned_location()}. "
@@ -2318,21 +2618,46 @@ def _build_groq_messages(prompt, channel="dm", sender_label="", category="generi
     ]
 
 
-def query_groq(prompt, channel="dm", sender_label="", category="generic"):
-    if not GROQ_API_KEY:
+def query_groq(prompt, channel="dm", sender_label="", category="generic", max_tokens=None, retry_max_tokens=None):
+    cfg = _cfg()
+    api_key = _load_api_key()
+    if not api_key:
         return "AI offline (Missing API key)"
+    headers = {"Authorization": f"Bearer {api_key}"}
+    messages = _build_groq_messages(prompt, channel=channel, sender_label=sender_label, category=category)
+    model = _normalize_groq_model(cfg.get('groq_model', GROQ_MODEL_DEFAULT))
+    normal_tokens = _groq_max_tokens(channel, retry=False, cfg=cfg) if max_tokens is None else int(max_tokens)
+    retry_tokens = _groq_max_tokens(channel, retry=True, cfg=cfg) if retry_max_tokens is None else int(retry_max_tokens)
+
     try:
-        headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
-        data = {
-            "model": MODEL,
-            "messages": _build_groq_messages(prompt, channel=channel, sender_label=sender_label, category=category),
-            "max_tokens": 60 if channel == "open" else 120,
-        }
-        r = requests.post("https://api.groq.com/openai/v1/chat/completions",
-                          headers=headers, json=data, timeout=15)
-        r.raise_for_status()
-        content = r.json()["choices"][0]["message"]["content"].strip()
-        return _compact_mesh_text(content, 110 if channel == "open" else 360)
+        last_finish_reason = ""
+        for attempt, max_tokens in enumerate((normal_tokens, retry_tokens), start=1):
+            data = {
+                "model": model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+            }
+            r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+                              headers=headers, json=data, timeout=15)
+            r.raise_for_status()
+            payload = r.json()
+            choice = (payload.get("choices") or [{}])[0]
+            message = choice.get("message") or {}
+            last_finish_reason = str(choice.get("finish_reason", ""))
+            content = str(message.get("content") or "").strip()
+
+            if content == "[NO_REPLY]":
+                return "[NO_REPLY]"
+            if content:
+                return _compact_mesh_text(content, 160 if channel == "open" else 360)
+
+            if last_finish_reason != "length":
+                break
+            print(f"Warning: AI response empty on attempt {attempt} (finish_reason=length, max_tokens={max_tokens}); retrying")
+
+        if last_finish_reason == "length":
+            print("Warning: AI response remained empty after retry; suppressing reply")
+        return "[NO_REPLY]"
     except Exception as e:
         print(f"Warning: AI error: {e}")
         return f"AI offline ({type(e).__name__})"
@@ -2702,9 +3027,16 @@ class GroqMeshBot:
             print(f"AI reply: {ai_reply}")
 
             self.ai_status = "ready"
+            if not ai_reply or ai_reply == "[NO_REPLY]":
+                print("AI chose not to reply.")
+                if not MODE3_ACTIVE:
+                    self.update_display(status='ok')
+                return
+
             rgb_set_mode("message", hold_s=5)
             send_long_message(self.interface, ai_reply, from_node)
             _log_mesh_message("tx", "dm", self.last_sender, ai_reply)
+            _record_reply_event("dm")
             print(f"Sent DM to {from_node}")
             _push_cyd_msg("dm", self.last_sender, ai_reply)
             _show_reply_bg(self, self.last_sender, ai_reply)
@@ -2812,7 +3144,7 @@ class GroqMeshBot:
         category, canned_reply = _classify_open_mesh_message(text)
         if OPEN_MESH_REPLY_MODE == "groq":
             reply = query_groq(text, channel="open", sender_label=sender_label, category=category)
-            if not reply or reply.startswith("AI offline"):
+            if not reply or reply == "[NO_REPLY]" or reply.startswith("AI offline"):
                 reply = canned_reply
         else:
             reply = canned_reply
@@ -2821,6 +3153,7 @@ class GroqMeshBot:
         print(f"Broadcast reply ({self.broadcast_count}/{BROADCAST_DAILY_MAX} today): {reply}")
         try:
             self._send_open_mesh_message(reply, peer_label=sender_label)
+            _record_reply_event("open")
         except Exception as e:
             print(f"Broadcast send error: {e}")
 
