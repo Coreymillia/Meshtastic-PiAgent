@@ -286,7 +286,7 @@ If you run [Pi-hole v6](https://pi-hole.net/) on your network, the bot can displ
 
 ### DNS spike alerting
 
-The bot tracks per-device DNS query counts between polls. If any device's query delta in one 60-second poll window exceeds `dns_spike_threshold` (default 300), a mesh DM alert fires and view 5 becomes active on the LCD. Alerts are deduplicated to once per IP per hour.
+The bot tracks per-device DNS query counts between polls. If any device's query delta in one 60-second poll window exceeds `dns_spike_threshold` (default 1000), a mesh DM alert fires and view 5 becomes active on the LCD. Alerts are deduplicated to once per IP per hour.
 
 ### Setup
 
@@ -296,7 +296,7 @@ Add to `config.json` (or use the Settings Portal):
 {
     "pihole_base_url": "http://YOUR_PIHOLE_IP/api",
     "pihole_password": "YOUR_PIHOLE_ADMIN_PASSWORD_HERE",
-    "dns_spike_threshold": 300
+    "dns_spike_threshold": 1000
 }
 ```
 

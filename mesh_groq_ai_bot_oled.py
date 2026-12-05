@@ -193,7 +193,7 @@ CHATBOT_PERSONALITY_PROMPT = _resolve_personality_prompt(_c)
 # Pi-hole integration — v6 requires password auth (POST /api/auth → session sid)
 PIHOLE_BASE_URL       = _c.get('pihole_base_url', '')   # e.g. 'http://192.168.0.103:8080/api'
 PIHOLE_PASSWORD       = _c.get('pihole_password', '')   # Pi-hole admin password
-DNS_SPIKE_THRESHOLD   = _c.get('dns_spike_threshold', 300)  # queries/poll above baseline = alert
+DNS_SPIKE_THRESHOLD   = _c.get('dns_spike_threshold', 1000)  # queries/poll above baseline = alert
 ENABLE_BOT            = _c.get('enable_bot', True)   # False = Pi.Alert/Pi-hole monitor only, no Groq/Meshtastic
 NWS_LATITUDE          = str(_c.get('nws_latitude', '')).strip()
 NWS_LONGITUDE         = str(_c.get('nws_longitude', '')).strip()
